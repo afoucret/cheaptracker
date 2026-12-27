@@ -1,0 +1,75 @@
+{
+  "Comment": "Run one crawler at a time and wait for the delay returned by each invocation.",
+  "StartAt": "RunCrawler",
+  "States": {
+    "RunCrawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CrawlerFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.crawler",
+      "Next": "CrawlerResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.Unknown",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "CheckErrorDelay"
+        }
+      ]
+    },
+    "CrawlerResult": {
+      "Type": "Pass",
+      "Parameters": {
+        "delay_sec.$": "$.crawler.Payload.delay_sec"
+      },
+      "Next": "WaitDelay"
+    },
+    "CheckErrorDelay": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.delay_sec",
+          "IsPresent": true,
+          "Next": "PreserveErrorDelay"
+        }
+      ],
+      "Default": "UseDefaultDelay"
+    },
+    "PreserveErrorDelay": {
+      "Type": "Pass",
+      "Parameters": {
+        "delay_sec.$": "$.delay_sec"
+      },
+      "Next": "WaitDelay"
+    },
+    "UseDefaultDelay": {
+      "Type": "Pass",
+      "Parameters": {
+        "delay_sec.$": "States.StringToJson('${DefaultDelaySec}')"
+      },
+      "Next": "WaitDelay"
+    },
+    "WaitDelay": {
+      "Type": "Wait",
+      "SecondsPath": "$.delay_sec",
+      "Next": "RunCrawler"
+    }
+  }
+}

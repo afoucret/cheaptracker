@@ -1,0 +1,246 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless denormalized BitTorrent DHT media search with S3, DuckDB, TMDB, and Bedrock
+
+Parameters:
+  TMDBApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional TMDB v3 API key; use either this or TMDBApiReadAccessToken
+  TMDBApiReadAccessToken:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional TMDB v4 read access token; use either this or TMDBApiKey
+  DefaultDelaySec:
+    Type: String
+    Default: '120'
+    AllowedPattern: '^([0-9]{1,4}|[1-7][0-9]{4}|8[0-5][0-9]{3}|86[0-3][0-9]{2}|86400)$'
+    ConstraintDescription: Must be an integer between 0 and 86400
+  CrawlDurationSec:
+    Type: Number
+    Default: 90
+    MinValue: 10
+    MaxValue: 150
+  TargetLangs:
+    Type: String
+    Default: en,fr,es,de
+    AllowedPattern: '^[a-z]{2}(,[a-z]{2})*$'
+  CompactorSchedule:
+    Type: String
+    Default: rate(1 day)
+  QueryAuthType:
+    Type: String
+    Default: NONE
+    AllowedValues: [NONE, AWS_IAM]
+    Description: Use AWS_IAM to restrict the Function URL instead of public anonymous access
+  QueryCorsOrigin:
+    Type: String
+    Default: '*'
+
+Conditions:
+  PublicQueryUrl: !Equals [!Ref QueryAuthType, NONE]
+
+Resources:
+  TorrentBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireProcessedRawBatches
+            Status: Enabled
+            Prefix: raw/
+            ExpirationInDays: 3
+          - Id: ExpireTmdbCache
+            Status: Enabled
+            Prefix: cache/tmdb/
+            ExpirationInDays: 30
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  CrawlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: crawler.handler.lambda_handler
+      Runtime: python3.12
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 180
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          BUCKET: !Ref TorrentBucket
+          DEFAULT_DELAY_SEC: !Ref DefaultDelaySec
+          CRAWL_DURATION_SEC: !Ref CrawlDurationSec
+          TARGET_LANGS: !Ref TargetLangs
+          TMDB_API_KEY: !Ref TMDBApiKey
+          TMDB_API_READ_ACCESS_TOKEN: !Ref TMDBApiReadAccessToken
+          BEDROCK_MODEL_ID: amazon.titan-embed-text-v2:0
+      Policies:
+        - Statement:
+            - Sid: ReadTmdbCache
+              Effect: Allow
+              Action: [s3:GetObject]
+              Resource: !Sub ${TorrentBucket.Arn}/cache/tmdb/*
+            - Sid: WriteTmdbCache
+              Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub ${TorrentBucket.Arn}/cache/tmdb/*
+            - Sid: WriteRawBatches
+              Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub ${TorrentBucket.Arn}/raw/*
+            - Sid: ListTmdbCache
+              Effect: Allow
+              Action: [s3:ListBucket]
+              Resource: !GetAtt TorrentBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix: [cache/tmdb/*]
+            - Sid: InvokeTitanEmbedding
+              Effect: Allow
+              Action: [bedrock:InvokeModel]
+              Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0
+
+  CompactorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: compactor.handler.lambda_handler
+      Runtime: python3.12
+      Architectures: [arm64]
+      MemorySize: 1769
+      Timeout: 300
+      EphemeralStorage:
+        Size: 2048
+      Environment:
+        Variables:
+          BUCKET: !Ref TorrentBucket
+      Events:
+        NightlyCompaction:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref CompactorSchedule
+            Enabled: true
+      Policies:
+        - Statement:
+            - Sid: ReadCatalogAndRawBatches
+              Effect: Allow
+              Action: [s3:GetObject]
+              Resource:
+                - !Sub ${TorrentBucket.Arn}/media/catalog.parquet
+                - !Sub ${TorrentBucket.Arn}/raw/*
+            - Sid: WriteCompactedCatalog
+              Effect: Allow
+              Action: [s3:PutObject, s3:AbortMultipartUpload]
+              Resource: !Sub ${TorrentBucket.Arn}/media/catalog.parquet
+            - Sid: DeleteProcessedRawBatches
+              Effect: Allow
+              Action: [s3:DeleteObject]
+              Resource: !Sub ${TorrentBucket.Arn}/raw/*
+            - Sid: ListCatalogAndRawBatches
+              Effect: Allow
+              Action: [s3:ListBucket]
+              Resource: !GetAtt TorrentBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix: [raw/*, media/*]
+
+  QueryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures: [arm64]
+      MemorySize: 1769
+      Timeout: 15
+      Environment:
+        Variables:
+          BUCKET: !Ref TorrentBucket
+          BEDROCK_MODEL_ID: amazon.titan-embed-text-v2:0
+          HOME: /tmp
+      Policies:
+        - Statement:
+            - Sid: ReadCatalogAndRawBatches
+              Effect: Allow
+              Action: [s3:GetObject]
+              Resource:
+                - !Sub ${TorrentBucket.Arn}/media/catalog.parquet
+                - !Sub ${TorrentBucket.Arn}/raw/*
+            - Sid: ListCatalogAndRawBatches
+              Effect: Allow
+              Action: [s3:ListBucket]
+              Resource: !GetAtt TorrentBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix: [raw/*, media/*]
+            - Sid: InvokeTitanEmbedding
+              Effect: Allow
+              Action: [bedrock:InvokeModel]
+              Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0
+    Metadata:
+      DockerContext: .
+      Dockerfile: query/Dockerfile
+      DockerTag: python3.12-arm64
+
+  QueryFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt QueryFunction.Arn
+      AuthType: !Ref QueryAuthType
+      Cors:
+        AllowOrigins: [!Ref QueryCorsOrigin]
+        AllowMethods: [GET]
+        AllowHeaders: [content-type]
+
+  QueryFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: PublicQueryUrl
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref QueryFunction
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  SequentialCrawlLoop:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: statemachine/sequential_crawl.asl.json
+      DefinitionSubstitutions:
+        CrawlerFunctionArn: !GetAtt CrawlerFunction.Arn
+        DefaultDelaySec: !Ref DefaultDelaySec
+      Policies:
+        - Statement:
+            - Sid: InvokeSequentialCrawler
+              Effect: Allow
+              Action: [lambda:InvokeFunction]
+              Resource: !GetAtt CrawlerFunction.Arn
+
+Outputs:
+  TorrentBucketName:
+    Value: !Ref TorrentBucket
+  SequentialCrawlLoopArn:
+    Value: !Ref SequentialCrawlLoop
+  QueryFunctionUrl:
+    Description: Public when QueryAuthType is NONE; use AWS_IAM for restricted access
+    Value: !GetAtt QueryFunctionUrl.FunctionUrl
+  QueryFunctionName:
+    Value: !Ref QueryFunction
+  CompactorFunctionName:
+    Value: !Ref CompactorFunction

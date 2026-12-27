@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import io
+import json
+import math
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("duckdb")
+pytest.importorskip("pyarrow")
+
+import duckdb
+
+from query.handler import handler
+import query.search as search_module
+from query.search import BedrockEmbedder, Storage, search, validate_params
+from shared.schema import (
+    EMBEDDING_DIMENSIONS,
+    media_record,
+    torrent_record,
+    write_parquet,
+)
+
+UPDATED_AT = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+def storage(root: Path) -> Storage:
+    return Storage(
+        catalog=str(root / "media" / "catalog.parquet"),
+        raw_pattern=str(root / "raw" / "**" / "*.parquet"),
+    )
+
+
+def torrent(identifier: int, name: str, season: int | None = None, episode: int | None = None) -> dict:
+    return torrent_record(
+        infohash=f"{identifier:040x}",
+        name=name,
+        size_bytes=1000 + identifier,
+        season=season,
+        episode=episode,
+        created_at=UPDATED_AT,
+    )
+
+
+def media(
+    identifier: int,
+    title: str,
+    *,
+    media_type: str = "movie",
+    titles: dict[str, str] | None = None,
+    descriptions: dict[str, str] | None = None,
+    torrents: list[dict] | None = None,
+    embedding: list[float] | None = None,
+    popularity: float = 0,
+    rating: float = 8,
+    votes: int = 100,
+    release_date: str = "2024-01-01",
+    actors: list[str] | None = None,
+    director: str | None = None,
+    franchise: str | None = None,
+    genres: list[str] | None = None,
+) -> dict:
+    return media_record(
+        media_type=media_type,
+        tmdb_id=identifier,
+        imdb_id=f"tt{identifier:07d}",
+        titles=titles or {"en": title},
+        descriptions=descriptions or {"en": f"{title} description"},
+        actors=actors or [],
+        director=director,
+        franchise=franchise,
+        genres=genres or [],
+        popularity=popularity,
+        vote_average=rating,
+        vote_count=votes,
+        release_date=release_date,
+        embedding=embedding,
+        torrents=torrents or [],
+        updated_at=UPDATED_AT,
+    )
+
+
+def write(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_parquet(records, path)
+
+
+def test_season_episode_filter_returns_only_matching_nested_torrents(tmp_path: Path) -> None:
+    write(
+        tmp_path / "raw" / "tv.parquet",
+        [
+            media(
+                1,
+                "Example",
+                media_type="tv",
+                titles={"en": "Example", "fr": "Exemple"},
+                descriptions={"en": "English", "fr": "Francais"},
+                torrents=[
+                    torrent(1, "S01E02", 1, 2),
+                    torrent(2, "Season 1", 1, None),
+                    torrent(3, "S01E03", 1, 3),
+                    torrent(4, "S02E02", 2, 2),
+                ],
+            )
+        ],
+    )
+
+    results = search(
+        {"type": "tv", "season": "1", "episode": "2", "lang": "fr"},
+        storage=storage(tmp_path),
+    )
+
+    assert len(results) == 1
+    assert results[0]["title"] == "Exemple"
+    assert results[0]["description"] == "Francais"
+    assert [(item["season"], item["episode"]) for item in results[0]["torrents"]] == [(1, 2), (1, None)]
+
+
+def test_new_raw_files_are_visible_without_recreating_the_engine(tmp_path: Path) -> None:
+    from query.search import SearchEngine
+
+    write(tmp_path / "media" / "catalog.parquet", [media(1, "Catalog")])
+    engine = SearchEngine(storage=storage(tmp_path))
+    assert [result["title"] for result in engine.search({"mode": "text"})] == ["Catalog"]
+
+    write(tmp_path / "raw" / "new.parquet", [media(2, "Raw")])
+    results = engine.search({"mode": "text", "sort_by": "popularity"})
+
+    assert {result["title"] for result in results} == {"Catalog", "Raw"}
+
+
+def test_catalog_and_raw_rows_are_merged_before_ranking(tmp_path: Path) -> None:
+    old = media(1, "Old title", torrents=[torrent(1, "old duplicate")])
+    new = media(
+        1,
+        "New title",
+        torrents=[torrent(1, "new duplicate"), torrent(2, "raw only")],
+        popularity=20,
+    )
+    new["updated_at"] = datetime(2025, 1, 1, tzinfo=UTC)
+    new["torrents"][0]["created_at"] = datetime(2025, 1, 1, tzinfo=UTC)
+    write(tmp_path / "media" / "catalog.parquet", [old])
+    write(tmp_path / "raw" / "new.parquet", [new])
+
+    results = search({"q": "New title", "mode": "text"}, storage=storage(tmp_path))
+
+    assert len(results) == 1
+    assert results[0]["title"] == "New title"
+    assert results[0]["popularity"] == 20
+    torrents = {item["infohash"]: item for item in results[0]["torrents"]}
+    assert set(torrents) == {f"{1:040x}", f"{2:040x}"}
+    assert torrents[f"{1:040x}"]["name"] == "new duplicate"
+
+
+def test_s3_query_relists_when_compaction_removes_a_raw_file(tmp_path: Path, monkeypatch) -> None:
+    catalog = tmp_path / "catalog.parquet"
+    write(catalog, [media(1, "Catalog")])
+    missing = tmp_path / "deleted-raw.parquet"
+    configuration = Storage(
+        catalog="s3://bucket/media/catalog.parquet",
+        raw_pattern="s3://bucket/raw/",
+        bucket="bucket",
+    )
+    batches = iter([[str(catalog), str(missing)], [str(catalog)]])
+    monkeypatch.setattr(search_module, "_inputs", lambda storage: next(batches))
+    monkeypatch.setattr(search_module, "_connect", lambda storage: duckdb.connect())
+
+    results = search({"mode": "text"}, storage=configuration)
+
+    assert [result["title"] for result in results] == ["Catalog"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"q": "The Matrxi", "mode": "text"},
+        {"q": "hacker story", "mode": "text"},
+        {"q": "Matrix.1080p", "mode": "text"},
+        {"actor": "Keanu Reevs"},
+        {"director": "Lana Wachowsky"},
+        {"franchise": "Matrix Univers"},
+        {"genre": "science"},
+    ],
+)
+def test_text_and_typo_tolerant_filters(tmp_path: Path, params: dict[str, str]) -> None:
+    write(
+        tmp_path / "media" / "catalog.parquet",
+        [
+            media(
+                1,
+                "The Matrix",
+                titles={"en": "The Matrix", "fr": "Matrice"},
+                descriptions={"en": "A hacker story", "fr": "Un pirate"},
+                actors=["Keanu Reeves"],
+                director="Lana Wachowski",
+                franchise="Matrix Universe",
+                genres=["Science Fiction"],
+                torrents=[torrent(1, "Matrix.1080p")],
+            )
+        ],
+    )
+
+    results = search(params, storage=storage(tmp_path))
+
+    assert len(results) == 1
+    assert results[0]["media_key"] == "movie:1"
+
+
+def test_like_wildcards_in_user_input_are_matched_literally(tmp_path: Path) -> None:
+    write(
+        tmp_path / "media" / "catalog.parquet",
+        [media(1, "The Matrix"), media(2, "100%_Real!")],
+    )
+    configuration = storage(tmp_path)
+
+    for query in ("%", "_", "!"):
+        results = search({"q": query, "mode": "text"}, storage=configuration)
+        assert [result["media_key"] for result in results] == ["movie:2"]
+
+
+def test_vector_and_hybrid_search_use_cosine_and_keep_text_matches(tmp_path: Path) -> None:
+    first = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+    second = [0.0, 1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 2)
+    write(
+        tmp_path / "media" / "catalog.parquet",
+        [
+            media(1, "Alpha", embedding=first),
+            media(2, "Beta", embedding=second),
+            media(3, "Gamma"),
+        ],
+    )
+    calls: list[str] = []
+
+    def embed(text: str) -> list[float]:
+        calls.append(text)
+        return [2.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+
+    vector_results = search({"q": "semantic", "mode": "vector"}, storage=storage(tmp_path), embedder=embed)
+    assert [result["title"] for result in vector_results] == ["Alpha", "Beta"]
+    assert vector_results[0]["base_score"] == pytest.approx(1.0)
+    assert vector_results[1]["base_score"] == pytest.approx(0.0)
+
+    hybrid_results = search({"q": "Gamma", "mode": "hybrid"}, storage=storage(tmp_path), embedder=embed)
+    assert hybrid_results[0]["title"] == "Gamma"
+    assert calls == ["semantic", "Gamma"]
+
+
+def test_relevance_has_gentle_popularity_boost(tmp_path: Path) -> None:
+    write(tmp_path / "media" / "catalog.parquet", [media(1, "Popular", popularity=99)])
+
+    result = search({"q": "Popular", "mode": "text"}, storage=storage(tmp_path))[0]
+
+    assert result["base_score"] == pytest.approx(1.0)
+    assert result["score"] == pytest.approx(1.3)
+
+
+def test_sorting_filtering_and_result_bounds(tmp_path: Path) -> None:
+    write(
+        tmp_path / "media" / "catalog.parquet",
+        [
+            media(1, "One", popularity=5, rating=7, votes=50, release_date="2023-01-01"),
+            media(2, "Two", popularity=10, rating=9, votes=200, release_date="2024-01-01"),
+            media(3, "Three", popularity=1, rating=8, votes=100, release_date="2022-01-01"),
+        ],
+    )
+    configuration = storage(tmp_path)
+
+    for sort_by, expected in (
+        ("popularity", ["Two", "One", "Three"]),
+        ("rating", ["Two", "Three", "One"]),
+        ("recent", ["Two", "One", "Three"]),
+    ):
+        results = search({"sort_by": sort_by}, storage=configuration)
+        assert [result["title"] for result in results] == expected
+
+    filtered = search({"min_rating": 8, "min_votes": 100, "limit": 1}, storage=configuration)
+    assert [result["title"] for result in filtered] == ["Two"]
+    by_imdb = search({"imdb_id": "tt0000001"}, storage=configuration)
+    assert [result["title"] for result in by_imdb] == ["One"]
+
+
+def test_bedrock_titan_v2_request_and_normalization() -> None:
+    class Client:
+        def __init__(self) -> None:
+            self.request: dict[str, Any] = {}
+
+        def invoke_model(self, **kwargs: Any) -> dict[str, Any]:
+            self.request = kwargs
+            embedding = [2.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+            return {"body": io.BytesIO(json.dumps({"embedding": embedding}).encode())}
+
+    client = Client()
+    vector = BedrockEmbedder("us-east-1", client=client).embed("hello")
+    request = json.loads(client.request["body"])
+
+    assert client.request["modelId"] == "amazon.titan-embed-text-v2:0"
+    assert request == {"inputText": "hello", "dimensions": 256, "normalize": True}
+    assert len(vector) == EMBEDDING_DIMENSIONS
+    assert math.sqrt(sum(value * value for value in vector)) == pytest.approx(1.0)
+
+
+def test_validation_and_function_url_handler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for params in ({"mode": "invalid"}, {"min_rating": "nan"}, {"limit": 101}, {"type": "book"}):
+        with pytest.raises(ValueError):
+            validate_params(params)
+    with pytest.raises(ValueError):
+        validate_params({"mode": "vector"})
+
+    monkeypatch.setenv("QUERY_LOCAL_ROOT", str(tmp_path))
+    response = handler({"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": {}})
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"]) == {"count": 0, "results": []}
+
+    invalid = handler({"httpMethod": "GET", "queryStringParameters": {"mode": "invalid"}})
+    assert invalid["statusCode"] == 400
+    assert handler({"httpMethod": "POST"})["statusCode"] == 405

@@ -1,0 +1,5 @@
+boto3==1.38.27
+duckdb==1.3.2
+parse-torrent-title==1.4
+pyarrow==20.0.0
+pytz==2025.2
