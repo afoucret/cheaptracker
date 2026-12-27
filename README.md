@@ -118,7 +118,12 @@ The `search` action allows hybrid/text/vector queries at `GET /`. The `info` act
 | `GET /movie/{tmdb_id}` | Admin/read JWT with `info` | Optional `lang` | `200` with one movie detail |
 | `GET /tv/{tmdb_id}` | Admin/read JWT with `info` | Optional `lang` | `200` with one TV detail |
 | `GET /movie/{tmdb_id}/torrents` | Admin/read JWT with `info` | No query parameters | `200` with movie identity, `count`, and `torrents` |
-| `GET /tv/{tmdb_id}/torrents` | Admin/read JWT with `info` | No query parameters | `200` with TV identity, `count`, and `torrents` |
+| `GET /tv/{tmdb_id}/torrents` | Admin/read JWT with `info` | No query parameters | `200` with the show-level torrent collection |
+| `GET /tv/{tmdb_id}/seasons` | Admin/read JWT with `info` | No query parameters | `200` with discovered seasons |
+| `GET /tv/{tmdb_id}/seasons/{season}` | Admin/read JWT with `info` | No query parameters | `200` with one season summary |
+| `GET /tv/{tmdb_id}/seasons/{season}/episodes` | Admin/read JWT with `info` | No query parameters | `200` with discovered episodes |
+| `GET /tv/{tmdb_id}/seasons/{season}/episodes/{episode}` | Admin/read JWT with `info` | No query parameters | `200` with one episode summary |
+| `GET /tv/{tmdb_id}/seasons/{season}/episodes/{episode}/torrents` | Admin/read JWT with `info` | Optional `limit` and `offset` | `200` with one page of exact-episode torrents |
 | `POST /admin/tokens` | `MASTER_API_KEY` or admin JWT with `admin` | JSON `role` and optional `ttl_sec` | `201` with a new JWT and its claims |
 | `POST /auth/renew` | Admin/read JWT with `renew` | Optional JSON `ttl_sec` | `200` with a replacement JWT and its claims |
 | `OPTIONS` on any path | None | CORS preflight | `204` with an empty body |
@@ -183,9 +188,31 @@ curl --fail-with-body "${QUERY_URL}tv/1396" \
 
 A positive numeric TMDB ID is required. Unknown IDs return `404`, malformed IDs or unsupported parameters return `400`, and non-GET methods return `405`.
 
-### Torrents by media type and TMDB ID
+### TV season and episode hierarchy
 
-Torrent objects are exposed only through `GET /movie/{tmdb_id}/torrents` and `GET /tv/{tmdb_id}/torrents`, using the path to disambiguate movie and TV IDs. Both routes require the `info` action, accept no query parameters, and return up to 100 torrents.
+TV hierarchy routes are derived **only from discovered torrents**. They do not provide a complete TMDB episode guide: seasons and episodes with no discovered torrents are absent, except that an existing show with no torrents returns an empty `seasons` list. Torrents with a null season are excluded entirely. Season packs with a null episode contribute only to season-level `torrent_count`; they do not create episodes or appear in episode routes. Series packs with both values null are excluded.
+
+- `GET /tv/{tmdb_id}/seasons` returns `count` and `seasons`. Each season contains `season`, `episode_count` (distinct non-null episodes), and `torrent_count` (including season packs).
+- `GET /tv/{tmdb_id}/seasons/{season}` returns one season with the same fields plus the show identity.
+- `GET /tv/{tmdb_id}/seasons/{season}/episodes` returns `count` and `episodes`. Each episode contains `episode` and its exact-episode `torrent_count`.
+- `GET /tv/{tmdb_id}/seasons/{season}/episodes/{episode}` returns the show identity, `season`, `episode`, and `torrent_count`, without a `torrents` array.
+
+```bash
+curl --fail-with-body "${QUERY_URL}tv/1396/seasons" \
+  --header "Authorization: Bearer $READ_TOKEN"
+
+curl --fail-with-body "${QUERY_URL}tv/1396/seasons/2/episodes" \
+  --header "Authorization: Bearer $READ_TOKEN"
+
+curl --fail-with-body "${QUERY_URL}tv/1396/seasons/2/episodes/10" \
+  --header "Authorization: Bearer $READ_TOKEN"
+```
+
+These routes require `info` and accept no query parameters. Unknown shows, seasons, or episodes return `404`; invalid numbers return `400`.
+
+### Torrent collections
+
+Movie and show-level collections are available through `GET /movie/{tmdb_id}/torrents` and `GET /tv/{tmdb_id}/torrents`. They accept no query parameters and return up to 100 objects with `media_key`, `media_type`, `tmdb_id`, `imdb_id`, `count`, and `torrents`. The show-level TV collection includes episode torrents, season packs, and series packs.
 
 ```bash
 curl --fail-with-body "${QUERY_URL}movie/693134/torrents" \
@@ -195,7 +222,16 @@ curl --fail-with-body "${QUERY_URL}tv/1396/torrents" \
   --header "Authorization: Bearer $READ_TOKEN"
 ```
 
-The response contains `media_key`, `media_type`, `tmdb_id`, `imdb_id`, `count`, and `torrents`. `count` is the number of returned torrent objects. Unknown media returns `404`; malformed IDs or any supplied query parameter return `400`, and unsupported methods return `405`.
+Exact-episode torrents use `GET /tv/{tmdb_id}/seasons/{season}/episodes/{episode}/torrents`. Season and series packs are excluded. Pagination is available through `limit` (1–100, default 100) and `offset` (0–2,147,483,647, default 0):
+
+```bash
+curl --fail-with-body --get "${QUERY_URL}tv/1396/seasons/2/episodes/10/torrents" \
+  --header "Authorization: Bearer $READ_TOKEN" \
+  --data-urlencode "limit=100" \
+  --data-urlencode "offset=0"
+```
+
+The response contains the show identity, `season`, `episode`, `total` (all exact-episode torrents before pagination), `count` (objects in this page), `offset`, and `torrents`. An offset beyond the total returns an empty page when the episode exists. Torrent objects contain `infohash`, `name`, `season`, `episode`, `quality`, `size_bytes`, and `created_at`.
 
 ### Search parameters
 

@@ -11,7 +11,12 @@ import pytest
 from moto.server import ThreadedMotoServer
 
 from compactor.handler import Storage as CompactorStorage, compact
-from query.search import Storage as QueryStorage, search
+from query.search import (
+    Storage as QueryStorage,
+    get_tv_episode_torrents,
+    list_tv_seasons,
+    search,
+)
 from shared.schema import media_record, torrent_record, write_parquet
 
 pytestmark = pytest.mark.s3_integration
@@ -112,5 +117,36 @@ def test_moto_s3_compaction_and_query_with_duckdb_httpfs(tmp_path, monkeypatch):
         put_record(s3, bucket, "raw/2025/01/03/immediate.parquet", raw_only)
         immediate = search({"q": "Raw only", "mode": "text"}, storage=query_storage)
         assert [item["media_key"] for item in immediate] == ["movie:2"]
+
+        tv_raw = media_record(
+            media_type="tv",
+            tmdb_id=1396,
+            titles={"en": "Breaking Bad"},
+            descriptions={"en": "TV raw batch"},
+            torrents=[
+                torrent_record(
+                    infohash="c" * 40,
+                    name="S02E10",
+                    size_bytes=3,
+                    season=2,
+                    episode=10,
+                    created_at=new_date,
+                ),
+                torrent_record(
+                    infohash="d" * 40,
+                    name="Season 2 pack",
+                    size_bytes=4,
+                    season=2,
+                    created_at=new_date,
+                ),
+            ],
+            updated_at=new_date,
+        )
+        put_record(s3, bucket, "raw/2025/01/04/tv.parquet", tv_raw)
+        seasons = list_tv_seasons(1396, storage=query_storage)
+        assert seasons == [{"season": 2, "episode_count": 1, "torrent_count": 2}]
+        episode_page = get_tv_episode_torrents(1396, 2, 10, storage=query_storage)
+        assert episode_page["total"] == 1
+        assert episode_page["torrents"][0]["name"] == "S02E10"
     finally:
         server.stop()

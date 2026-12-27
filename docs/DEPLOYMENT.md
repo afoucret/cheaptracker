@@ -202,7 +202,24 @@ curl --fail-with-body "${QUERY_URL}tv/1396/torrents" \
   --header "Authorization: Bearer $READ_TOKEN"
 ```
 
-Each torrents response contains the media identity, `count`, and up to 100 torrent objects. Search and detail responses never include those objects.
+Each show-level torrents response contains the media identity, `count`, and up to 100 torrent objects. Search and detail responses never include those objects.
+
+List discovered TV seasons and episodes, then retrieve exact-episode torrents with pagination:
+
+```bash
+curl --fail-with-body "${QUERY_URL}tv/1396/seasons" \
+  --header "Authorization: Bearer $READ_TOKEN"
+
+curl --fail-with-body "${QUERY_URL}tv/1396/seasons/2/episodes" \
+  --header "Authorization: Bearer $READ_TOKEN"
+
+curl --fail-with-body --get "${QUERY_URL}tv/1396/seasons/2/episodes/10/torrents" \
+  --header "Authorization: Bearer $READ_TOKEN" \
+  --data-urlencode "limit=100" \
+  --data-urlencode "offset=0"
+```
+
+The hierarchy is derived only from discovered torrents, not the complete TMDB episode guide. Episode torrent responses include `total`, page `count`, `offset`, and `torrents`; increase `offset` by `limit` to retrieve subsequent pages. `limit` accepts 1–100 and `offset` accepts 0–2,147,483,647. Season and series packs are excluded from exact-episode results.
 
 Renew before expiry. Renewal returns a new JWT with the same role; the old JWT remains valid until its original expiry because the service stores no revocation state.
 

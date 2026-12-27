@@ -9,7 +9,16 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from query.auth import AuthError, TokenService
-from query.search import EmbeddingError, search
+from query.search import (
+    EmbeddingError,
+    get_tv_episode,
+    get_tv_episode_torrents,
+    get_tv_season,
+    list_tv_episodes,
+    list_tv_seasons,
+    search,
+    validate_params,
+)
 
 MAX_BODY_BYTES = 4096
 _auth_service: TokenService | None = None
@@ -127,6 +136,144 @@ def _media_results(
         raise AuthError(400, str(exc)) from exc
 
 
+def _tv_path_parameters(
+    raw_tmdb_id: str,
+    raw_season: str | None = None,
+    raw_episode: str | None = None,
+) -> Any:
+    values = {"tmdb_id": raw_tmdb_id}
+    if raw_season is not None:
+        values["season"] = raw_season
+    if raw_episode is not None:
+        values["episode"] = raw_episode
+    try:
+        return validate_params(values)
+    except ValueError as exc:
+        raise AuthError(400, str(exc)) from exc
+
+
+def _pagination(parameters: Mapping[str, Any]) -> tuple[int, int]:
+    if set(parameters) - {"limit", "offset"}:
+        raise AuthError(400, "Torrents routes accept only limit and offset")
+
+    def integer(name: str, default: int, minimum: int, maximum: int) -> int:
+        raw = parameters.get(name)
+        if raw is None:
+            return default
+        if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+            raise AuthError(400, f"{name} must be an integer")
+        if isinstance(raw, str) and not re.fullmatch(r"[0-9]+", raw):
+            raise AuthError(400, f"{name} must be an integer")
+        value = int(raw)
+        if not minimum <= value <= maximum:
+            raise AuthError(400, f"{name} is out of range")
+        return value
+
+    return (
+        integer("limit", 100, 1, 100),
+        integer("offset", 0, 0, 2_147_483_647),
+    )
+
+
+def _tv_identity(tmdb_id: int) -> dict[str, Any]:
+    return {
+        "media_key": f"tv:{tmdb_id}",
+        "media_type": "tv",
+        "tmdb_id": tmdb_id,
+    }
+
+
+def _reject_query_parameters(event: Mapping[str, Any]) -> None:
+    if _parameters(event):
+        raise AuthError(400, "This route does not accept query parameters")
+
+
+def _tv_hierarchy_response(
+    event: Mapping[str, Any],
+    method: str,
+    path: str,
+    principal: Any,
+) -> dict[str, Any] | None:
+    episode_torrents_match = re.fullmatch(
+        r"/tv/([^/]+)/seasons/([^/]+)/episodes/([^/]+)/torrents", path
+    )
+    episode_match = re.fullmatch(
+        r"/tv/([^/]+)/seasons/([^/]+)/episodes/([^/]+)", path
+    )
+    episodes_match = re.fullmatch(r"/tv/([^/]+)/seasons/([^/]+)/episodes", path)
+    season_match = re.fullmatch(r"/tv/([^/]+)/seasons/([^/]+)", path)
+    seasons_match = re.fullmatch(r"/tv/([^/]+)/seasons", path)
+    if not any((episode_torrents_match, episode_match, episodes_match, season_match, seasons_match)):
+        return None
+    if method != "GET":
+        return _response(405, {"error": "Method not allowed"})
+    if not principal.has_action("info"):
+        raise AuthError(403, "Info action required")
+
+    if episode_torrents_match:
+        raw_tmdb_id, raw_season, raw_episode = episode_torrents_match.groups()
+        parameters = _tv_path_parameters(raw_tmdb_id, raw_season, raw_episode)
+        limit, offset = _pagination(_parameters(event))
+        result = get_tv_episode_torrents(
+            parameters.tmdb_id,
+            parameters.season,
+            parameters.episode,
+            limit=limit,
+            offset=offset,
+        )
+        if result is None:
+            return _response(404, {"error": "Episode not found"})
+        return _response(200, {
+            **_tv_identity(parameters.tmdb_id),
+            "season": parameters.season,
+            "episode": parameters.episode,
+            **result,
+        })
+
+    if episode_match:
+        _reject_query_parameters(event)
+        raw_tmdb_id, raw_season, raw_episode = episode_match.groups()
+        parameters = _tv_path_parameters(raw_tmdb_id, raw_season, raw_episode)
+        result = get_tv_episode(parameters.tmdb_id, parameters.season, parameters.episode)
+        if result is None:
+            return _response(404, {"error": "Episode not found"})
+        return _response(200, {**_tv_identity(parameters.tmdb_id), **result})
+
+    if episodes_match:
+        _reject_query_parameters(event)
+        raw_tmdb_id, raw_season = episodes_match.groups()
+        parameters = _tv_path_parameters(raw_tmdb_id, raw_season)
+        result = list_tv_episodes(parameters.tmdb_id, parameters.season)
+        if result is None:
+            return _response(404, {"error": "Season not found"})
+        return _response(200, {
+            **_tv_identity(parameters.tmdb_id),
+            "season": parameters.season,
+            "count": len(result),
+            "episodes": result,
+        })
+
+    if season_match:
+        _reject_query_parameters(event)
+        raw_tmdb_id, raw_season = season_match.groups()
+        parameters = _tv_path_parameters(raw_tmdb_id, raw_season)
+        result = get_tv_season(parameters.tmdb_id, parameters.season)
+        if result is None:
+            return _response(404, {"error": "Season not found"})
+        return _response(200, {**_tv_identity(parameters.tmdb_id), **result})
+
+    _reject_query_parameters(event)
+    parameters = _tv_path_parameters(seasons_match.group(1))
+    result = list_tv_seasons(parameters.tmdb_id)
+    if result is None:
+        return _response(404, {"error": "TV show not found"})
+    return _response(200, {
+        **_tv_identity(parameters.tmdb_id),
+        "count": len(result),
+        "seasons": result,
+    })
+
+
 def handler(event: Mapping[str, Any] | None = None, context: Any = None) -> dict[str, Any]:
     event = event or {}
     try:
@@ -153,6 +300,10 @@ def handler(event: Mapping[str, Any] | None = None, context: Any = None) -> dict
             body = _json_body(event, allowed_fields={"ttl_sec"})
             credential, token = service.renew_token(principal, ttl_sec=body.get("ttl_sec"))
             return _response(200, {"token": credential, **token.public_dict()})
+
+        tv_hierarchy = _tv_hierarchy_response(event, method, path, principal)
+        if tv_hierarchy is not None:
+            return tv_hierarchy
 
         torrents_match = re.fullmatch(r"/(movie|tv)/([^/]+)/torrents", path)
         if torrents_match:

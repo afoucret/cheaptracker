@@ -785,3 +785,215 @@ def search(
     bedrock_client: Any = None,
 ) -> list[dict[str, Any]]:
     return SearchEngine(storage=storage, embedder=embedder, bedrock_client=bedrock_client).search(params)
+
+
+TV_TORRENTS_CTE = """
+WITH media AS (
+    SELECT torrents
+    FROM normalized
+    WHERE media_type = 'tv' AND tmdb_id = ?
+),
+torrent_rows AS (
+    SELECT UNNEST(torrents) AS torrent
+    FROM media
+)
+"""
+
+
+def _read_tv(
+    storage: Storage | None,
+    tmdb_id: int,
+    reader: Callable[[duckdb.DuckDBPyConnection], Any],
+) -> Any:
+    configuration = storage or storage_from_env()
+    inputs = _inputs(configuration)
+    if not inputs:
+        return None
+    for attempt in range(2):
+        connection = _connect(configuration)
+        try:
+            connection.read_parquet(inputs, union_by_name=True).create_view("source")
+            _normalized_view(connection)
+            exists = connection.execute(
+                "SELECT count(*) FROM normalized WHERE media_type = 'tv' AND tmdb_id = ?",
+                [tmdb_id],
+            ).fetchone()[0]
+            if not exists:
+                return None
+            return reader(connection)
+        except duckdb.IOException:
+            if attempt == 1 or not configuration.s3:
+                raise
+            refreshed = _inputs(configuration)
+            if refreshed == inputs:
+                raise
+            inputs = refreshed
+            if not inputs:
+                return None
+        finally:
+            connection.close()
+    return None
+
+
+def _season_rows(
+    connection: duckdb.DuckDBPyConnection,
+    tmdb_id: int,
+    season: int | None = None,
+) -> list[tuple[Any, ...]]:
+    sql = TV_TORRENTS_CTE + """
+SELECT
+    torrent.season AS season,
+    count(DISTINCT torrent.episode) AS episode_count,
+    count(*) AS torrent_count
+FROM torrent_rows
+WHERE torrent.season IS NOT NULL
+"""
+    parameters: list[Any] = [tmdb_id]
+    if season is not None:
+        sql += " AND torrent.season = ?\n"
+        parameters.append(season)
+    sql += "GROUP BY torrent.season ORDER BY torrent.season"
+    return connection.execute(sql, parameters).fetchall()
+
+
+def _episode_rows(
+    connection: duckdb.DuckDBPyConnection,
+    tmdb_id: int,
+    season: int,
+    episode: int | None = None,
+) -> list[tuple[Any, ...]]:
+    sql = TV_TORRENTS_CTE + """
+SELECT
+    torrent.episode AS episode,
+    count(*) AS torrent_count
+FROM torrent_rows
+WHERE torrent.season = ? AND torrent.episode IS NOT NULL
+"""
+    parameters: list[Any] = [tmdb_id, season]
+    if episode is not None:
+        sql += " AND torrent.episode = ?\n"
+        parameters.append(episode)
+    sql += "GROUP BY torrent.episode ORDER BY torrent.episode"
+    return connection.execute(sql, parameters).fetchall()
+
+
+def _season_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "season": row[0],
+        "episode_count": row[1],
+        "torrent_count": row[2],
+    }
+
+
+def _episode_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "episode": row[0],
+        "torrent_count": row[1],
+    }
+
+
+def list_tv_seasons(
+    tmdb_id: int,
+    *,
+    storage: Storage | None = None,
+) -> list[dict[str, Any]] | None:
+    return _read_tv(
+        storage,
+        tmdb_id,
+        lambda connection: [
+            _season_dict(row) for row in _season_rows(connection, tmdb_id)
+        ],
+    )
+
+
+def get_tv_season(
+    tmdb_id: int,
+    season: int,
+    *,
+    storage: Storage | None = None,
+) -> dict[str, Any] | None:
+    def reader(connection: duckdb.DuckDBPyConnection) -> dict[str, Any] | None:
+        rows = _season_rows(connection, tmdb_id, season)
+        return _season_dict(rows[0]) if rows else None
+
+    return _read_tv(storage, tmdb_id, reader)
+
+
+def list_tv_episodes(
+    tmdb_id: int,
+    season: int,
+    *,
+    storage: Storage | None = None,
+) -> list[dict[str, Any]] | None:
+    def reader(connection: duckdb.DuckDBPyConnection) -> list[dict[str, Any]] | None:
+        if not _season_rows(connection, tmdb_id, season):
+            return None
+        return [
+            _episode_dict(row)
+            for row in _episode_rows(connection, tmdb_id, season)
+        ]
+
+    return _read_tv(storage, tmdb_id, reader)
+
+
+def get_tv_episode(
+    tmdb_id: int,
+    season: int,
+    episode: int,
+    *,
+    storage: Storage | None = None,
+) -> dict[str, Any] | None:
+    def reader(connection: duckdb.DuckDBPyConnection) -> dict[str, Any] | None:
+        rows = _episode_rows(connection, tmdb_id, season, episode)
+        if not rows:
+            return None
+        return {
+            "season": season,
+            **_episode_dict(rows[0]),
+        }
+
+    return _read_tv(storage, tmdb_id, reader)
+
+
+def get_tv_episode_torrents(
+    tmdb_id: int,
+    season: int,
+    episode: int,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+    storage: Storage | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer between 1 and 100")
+    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 2_147_483_647:
+        raise ValueError("offset must be an integer between 0 and 2147483647")
+
+    def reader(connection: duckdb.DuckDBPyConnection) -> dict[str, Any] | None:
+        parameters = [tmdb_id, season, episode]
+        total = connection.execute(
+            TV_TORRENTS_CTE
+            + "SELECT count(*) FROM torrent_rows WHERE torrent.season = ? AND torrent.episode = ?",
+            parameters,
+        ).fetchone()[0]
+        if not total:
+            return None
+        rows = connection.execute(
+            TV_TORRENTS_CTE
+            + """
+SELECT torrent
+FROM torrent_rows
+WHERE torrent.season = ? AND torrent.episode = ?
+ORDER BY torrent.infohash
+LIMIT ? OFFSET ?
+""",
+            parameters + [limit, offset],
+        ).fetchall()
+        return {
+            "total": total,
+            "count": len(rows),
+            "offset": offset,
+            "torrents": [_json_value(row[0]) for row in rows],
+        }
+
+    return _read_tv(storage, tmdb_id, reader)

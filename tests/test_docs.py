@@ -14,6 +14,11 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
         "GET /tv/{tmdb_id}",
         "GET /movie/{tmdb_id}/torrents",
         "GET /tv/{tmdb_id}/torrents",
+        "GET /tv/{tmdb_id}/seasons",
+        "GET /tv/{tmdb_id}/seasons/{season}",
+        "GET /tv/{tmdb_id}/seasons/{season}/episodes",
+        "GET /tv/{tmdb_id}/seasons/{season}/episodes/{episode}",
+        "GET /tv/{tmdb_id}/seasons/{season}/episodes/{episode}/torrents",
         "POST /admin/tokens",
         "POST /auth/renew",
         "OPTIONS",
@@ -44,7 +49,11 @@ def test_readme_documents_canonical_tmdb_storage_and_versioned_raw_cache():
 def test_readme_separates_torrent_subresources_from_search_and_detail():
     assert "Torrent objects are not included" in README
     assert "omit `base_score`, `score`, `relevance`, and `torrents`" in README
-    assert "Torrent objects are exposed only through" in README
+    assert "Exact-episode torrents use" in README
+    assert "Season and series packs are excluded" in README
+    assert "only from discovered torrents" in README
+    assert "Season packs with a null episode contribute only to season-level" in README
+    assert "0–2,147,483,647" in README
 
 
 def test_aws_deployment_guide_is_linked_and_covers_environment_only_master_key():

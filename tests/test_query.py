@@ -18,7 +18,7 @@ from query.auth import TokenService
 import query.handler as handler_module
 from query.handler import handler
 import query.search as search_module
-from query.search import BedrockEmbedder, Storage, search, validate_params
+from query.search import BedrockEmbedder, Storage, get_tv_episode_torrents, search, validate_params
 from shared.schema import (
     EMBEDDING_DIMENSIONS,
     media_record,
@@ -422,3 +422,136 @@ def test_movie_and_tv_detail_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
     assert request("/movie/693134", params={"season": "2"})["statusCode"] == 400
     assert request("/movie/693134", method="POST")["statusCode"] == 405
     assert request("/movie/693134", token=master_key)["statusCode"] == 403
+
+
+def test_tv_season_episode_hierarchy_and_episode_torrent_pagination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write(
+        tmp_path / "media" / "catalog.parquet",
+        [
+            media(
+                1396,
+                "Breaking Bad",
+                media_type="tv",
+                torrents=[
+                    torrent(1, "S01E01", 1, 1),
+                    torrent(2, "S01E02", 1, 2),
+                    torrent(3, "Season 1 pack", 1, None),
+                    torrent(4, "S02E01", 2, 1),
+                    torrent(5, "S02E10 A", 2, 10),
+                    torrent(6, "S02E10 B", 2, 10),
+                    torrent(7, "Season 2 pack", 2, None),
+                    torrent(8, "Complete series", None, None),
+                    torrent(9, "Season 3 pack", 3, None),
+                ],
+            ),
+            media(999, "Empty Show", media_type="tv"),
+        ],
+    )
+    monkeypatch.setenv("QUERY_LOCAL_ROOT", str(tmp_path))
+    master_key = "hierarchy-test-master-key-with-32-bytes"
+    auth_service = TokenService(master_api_key=master_key)
+    master = auth_service.authenticate(master_key)
+    credential, _ = auth_service.create_token(master, role="read")
+    monkeypatch.setattr(handler_module, "get_auth_service", lambda: auth_service)
+
+    def request(path: str, *, method: str = "GET", params=None, token: str = credential):
+        return handler({
+            "requestContext": {"http": {"method": method, "path": path}},
+            "queryStringParameters": params or {},
+            "headers": {"Authorization": f"Bearer {token}"},
+        })
+
+    seasons_response = request("/tv/1396/seasons")
+    assert seasons_response["statusCode"] == 200
+    seasons = json.loads(seasons_response["body"])
+    assert seasons["count"] == 3
+    assert seasons["seasons"] == [
+        {"season": 1, "episode_count": 2, "torrent_count": 3},
+        {"season": 2, "episode_count": 2, "torrent_count": 4},
+        {"season": 3, "episode_count": 0, "torrent_count": 1},
+    ]
+
+    season_response = request("/tv/1396/seasons/2")
+    assert season_response["statusCode"] == 200
+    season = json.loads(season_response["body"])
+    assert season["media_key"] == "tv:1396"
+    assert season["season"] == 2
+    assert season["episode_count"] == 2
+    assert season["torrent_count"] == 4
+
+    episodes_response = request("/tv/1396/seasons/2/episodes")
+    assert episodes_response["statusCode"] == 200
+    episodes = json.loads(episodes_response["body"])
+    assert episodes["count"] == 2
+    assert episodes["episodes"] == [
+        {"episode": 1, "torrent_count": 1},
+        {"episode": 10, "torrent_count": 2},
+    ]
+
+    empty_episodes = request("/tv/1396/seasons/3/episodes")
+    assert empty_episodes["statusCode"] == 200
+    assert json.loads(empty_episodes["body"])["episodes"] == []
+    empty_show = request("/tv/999/seasons")
+    assert empty_show["statusCode"] == 200
+    assert json.loads(empty_show["body"])["seasons"] == []
+
+    episode_response = request("/tv/1396/seasons/2/episodes/10")
+    assert episode_response["statusCode"] == 200
+    episode = json.loads(episode_response["body"])
+    assert episode["season"] == 2
+    assert episode["episode"] == 10
+    assert episode["torrent_count"] == 2
+    assert "torrents" not in episode
+
+    torrents_response = request("/tv/1396/seasons/2/episodes/10/torrents")
+    assert torrents_response["statusCode"] == 200
+    torrents = json.loads(torrents_response["body"])
+    assert torrents["total"] == 2
+    assert torrents["count"] == 2
+    assert torrents["offset"] == 0
+    assert {item["name"] for item in torrents["torrents"]} == {"S02E10 A", "S02E10 B"}
+    assert all(item["season"] == 2 and item["episode"] == 10 for item in torrents["torrents"])
+
+    second_page = request(
+        "/tv/1396/seasons/2/episodes/10/torrents",
+        params={"limit": "1", "offset": "1"},
+    )
+    page = json.loads(second_page["body"])
+    assert page["total"] == 2
+    assert page["count"] == 1
+    assert page["offset"] == 1
+    assert page["torrents"][0]["name"] == "S02E10 B"
+
+    beyond_page = request(
+        "/tv/1396/seasons/2/episodes/10/torrents",
+        params={"limit": "1", "offset": "2"},
+    )
+    assert json.loads(beyond_page["body"]) == {
+        "media_key": "tv:1396",
+        "media_type": "tv",
+        "tmdb_id": 1396,
+        "season": 2,
+        "episode": 10,
+        "total": 2,
+        "count": 0,
+        "offset": 2,
+        "torrents": [],
+    }
+
+    assert request("/tv/1000/seasons")["statusCode"] == 404
+    assert request("/tv/1396/seasons/4")["statusCode"] == 404
+    assert request("/tv/1396/seasons/2/episodes/3")["statusCode"] == 404
+    assert request("/tv/1396/seasons/2/episodes/3/torrents")["statusCode"] == 404
+    assert request("/tv/1396/seasons/1001")["statusCode"] == 400
+    assert request("/tv/1396/seasons/2/episodes/10001")["statusCode"] == 400
+    assert request("/tv/1396/seasons/2/episodes/10/torrents", params={"limit": "0"})["statusCode"] == 400
+    assert request("/tv/1396/seasons/2/episodes/10/torrents", params={"offset": "-1"})["statusCode"] == 400
+    assert request("/tv/1396/seasons/2/episodes/10/torrents", params={"offset": "2147483648"})["statusCode"] == 400
+    with pytest.raises(ValueError, match="2147483647"):
+        get_tv_episode_torrents(1396, 2, 10, offset=2_147_483_648, storage=storage(tmp_path))
+    assert request("/tv/1396/seasons", params={"season": "2"})["statusCode"] == 400
+    assert request("/tv/1396/seasons/2/episodes/10/torrents", method="POST")["statusCode"] == 405
+    assert request("/tv/1396/seasons/2/episodes/10/torrents", token=master_key)["statusCode"] == 403
