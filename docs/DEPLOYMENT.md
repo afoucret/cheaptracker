@@ -190,7 +190,19 @@ curl --fail-with-body "${QUERY_URL}tv/1396" \
   --header "Authorization: Bearer $READ_TOKEN"
 ```
 
-These routes return localized metadata and up to 100 nested torrents. Unknown IDs return `404`; malformed IDs return `400`.
+These routes return localized metadata without torrent objects. Unknown IDs return `404`; malformed IDs return `400`.
+
+Fetch torrents separately from the movie/TV subresources:
+
+```bash
+curl --fail-with-body "${QUERY_URL}movie/693134/torrents" \
+  --header "Authorization: Bearer $READ_TOKEN"
+
+curl --fail-with-body "${QUERY_URL}tv/1396/torrents" \
+  --header "Authorization: Bearer $READ_TOKEN"
+```
+
+Each torrents response contains the media identity, `count`, and up to 100 torrent objects. Search and detail responses never include those objects.
 
 Renew before expiry. Renewal returns a new JWT with the same role; the old JWT remains valid until its original expiry because the service stores no revocation state.
 

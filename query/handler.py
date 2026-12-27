@@ -103,6 +103,30 @@ def _json_body(event: Mapping[str, Any], *, allowed_fields: set[str]) -> Mapping
     return value
 
 
+def _media_results(
+    media_type: str,
+    raw_tmdb_id: str,
+    parameters: Mapping[str, Any],
+    *,
+    allowed_fields: set[str],
+) -> list[dict[str, Any]]:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", raw_tmdb_id):
+        raise AuthError(400, "tmdb_id must be a positive integer")
+    if set(parameters) - allowed_fields:
+        raise AuthError(400, "Request contains unsupported query parameters")
+    query = {
+        "type": media_type,
+        "tmdb_id": raw_tmdb_id,
+        "limit": "1",
+    }
+    if "lang" in allowed_fields and "lang" in parameters:
+        query["lang"] = parameters["lang"]
+    try:
+        return search(query)
+    except ValueError as exc:
+        raise AuthError(400, str(exc)) from exc
+
+
 def handler(event: Mapping[str, Any] | None = None, context: Any = None) -> dict[str, Any]:
     event = event or {}
     try:
@@ -130,6 +154,32 @@ def handler(event: Mapping[str, Any] | None = None, context: Any = None) -> dict
             credential, token = service.renew_token(principal, ttl_sec=body.get("ttl_sec"))
             return _response(200, {"token": credential, **token.public_dict()})
 
+        torrents_match = re.fullmatch(r"/(movie|tv)/([^/]+)/torrents", path)
+        if torrents_match:
+            if method != "GET":
+                return _response(405, {"error": "Method not allowed"})
+            if not principal.has_action("info"):
+                raise AuthError(403, "Info action required")
+            media_type, raw_tmdb_id = torrents_match.groups()
+            results = _media_results(
+                media_type,
+                raw_tmdb_id,
+                _parameters(event),
+                allowed_fields=set(),
+            )
+            if not results:
+                return _response(404, {"error": "Media not found"})
+            result = results[0]
+            torrents = result["torrents"]
+            return _response(200, {
+                "media_key": result["media_key"],
+                "media_type": result["media_type"],
+                "tmdb_id": result["tmdb_id"],
+                "imdb_id": result["imdb_id"],
+                "count": len(torrents),
+                "torrents": torrents,
+            })
+
         detail_match = re.fullmatch(r"/(movie|tv)/([^/]+)", path)
         if detail_match:
             if method != "GET":
@@ -137,28 +187,18 @@ def handler(event: Mapping[str, Any] | None = None, context: Any = None) -> dict
             if not principal.has_action("info"):
                 raise AuthError(403, "Info action required")
             media_type, raw_tmdb_id = detail_match.groups()
-            if not re.fullmatch(r"[1-9][0-9]{0,18}", raw_tmdb_id):
-                raise AuthError(400, "tmdb_id must be a positive integer")
-            parameters = _parameters(event)
-            if set(parameters) - {"lang"}:
-                raise AuthError(400, "Detail routes support only the lang parameter")
-            query = {
-                "type": media_type,
-                "tmdb_id": raw_tmdb_id,
-                "limit": "1",
-            }
-            if "lang" in parameters:
-                query["lang"] = parameters["lang"]
-            try:
-                results = search(query)
-            except ValueError as exc:
-                return _response(400, {"error": str(exc)})
+            results = _media_results(
+                media_type,
+                raw_tmdb_id,
+                _parameters(event),
+                allowed_fields={"lang"},
+            )
             if not results:
                 return _response(404, {"error": "Media not found"})
             detail = {
                 key: value
                 for key, value in results[0].items()
-                if key not in {"base_score", "score", "relevance"}
+                if key not in {"base_score", "score", "relevance", "torrents"}
             }
             return _response(200, detail)
 
@@ -173,7 +213,11 @@ def handler(event: Mapping[str, Any] | None = None, context: Any = None) -> dict
                 return _response(400, {"error": str(exc)})
             except EmbeddingError:
                 return _response(502, {"error": "Embedding provider unavailable"})
-            return _response(200, {"count": len(results), "results": results})
+            public_results = [
+                {key: value for key, value in result.items() if key != "torrents"}
+                for result in results
+            ]
+            return _response(200, {"count": len(public_results), "results": public_results})
 
         return _response(404, {"error": "Not found"})
     except AuthError as exc:

@@ -12,6 +12,8 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
         "GET /",
         "GET /movie/{tmdb_id}",
         "GET /tv/{tmdb_id}",
+        "GET /movie/{tmdb_id}/torrents",
+        "GET /tv/{tmdb_id}/torrents",
         "POST /admin/tokens",
         "POST /auth/renew",
         "OPTIONS",
@@ -37,6 +39,12 @@ def test_readme_documents_canonical_tmdb_storage_and_versioned_raw_cache():
     assert "cache/tmdb/v2/{append_sha256}/{media_type}_{tmdb_id}.json" in README
     assert "numeric `tmdb_id`" in README
     assert "binary image assets are not downloaded" in README
+
+
+def test_readme_separates_torrent_subresources_from_search_and_detail():
+    assert "Torrent objects are not included" in README
+    assert "omit `base_score`, `score`, `relevance`, and `torrents`" in README
+    assert "Torrent objects are exposed only through" in README
 
 
 def test_aws_deployment_guide_is_linked_and_covers_environment_only_master_key():

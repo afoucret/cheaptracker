@@ -380,7 +380,7 @@ def test_movie_and_tv_detail_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
     assert movie["tmdb_id"] == 693134
     assert movie["title"] == "Dune FR"
     assert movie["description"] == "Désert"
-    assert len(movie["torrents"]) == 1
+    assert "torrents" not in movie
     assert "score" not in movie and "relevance" not in movie
 
     tv_response = request("/tv/1396")
@@ -388,9 +388,35 @@ def test_movie_and_tv_detail_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
     tv = json.loads(tv_response["body"])
     assert tv["media_key"] == "tv:1396"
     assert tv["title"] == "Breaking Bad"
-    assert tv["torrents"][0]["season"] == 2
-    assert tv["torrents"][0]["episode"] == 10
+    assert "torrents" not in tv
 
+    search_response = request("/", params={"q": "Dune", "mode": "text"})
+    assert search_response["statusCode"] == 200
+    search_results = json.loads(search_response["body"])["results"]
+    assert len(search_results) == 1
+    assert "torrents" not in search_results[0]
+
+    movie_torrents_response = request("/movie/693134/torrents")
+    assert movie_torrents_response["statusCode"] == 200
+    movie_torrents = json.loads(movie_torrents_response["body"])
+    assert set(movie_torrents) == {"media_key", "media_type", "tmdb_id", "imdb_id", "count", "torrents"}
+    assert movie_torrents["media_key"] == "movie:693134"
+    assert movie_torrents["count"] == 1
+    assert movie_torrents["torrents"][0]["name"] == "Dune.2160p"
+
+    tv_torrents_response = request("/tv/1396/torrents")
+    assert tv_torrents_response["statusCode"] == 200
+    tv_torrents = json.loads(tv_torrents_response["body"])
+    assert tv_torrents["media_key"] == "tv:1396"
+    assert tv_torrents["count"] == 1
+    assert tv_torrents["torrents"][0]["season"] == 2
+    assert tv_torrents["torrents"][0]["episode"] == 10
+
+    assert request("/movie/999/torrents")["statusCode"] == 404
+    assert request("/movie/not-a-number/torrents")["statusCode"] == 400
+    assert request("/movie/693134/torrents", params={"lang": "fr"})["statusCode"] == 400
+    assert request("/movie/693134/torrents", method="POST")["statusCode"] == 405
+    assert request("/movie/693134/torrents", token=master_key)["statusCode"] == 403
     assert request("/movie/999")["statusCode"] == 404
     assert request("/movie/not-a-number")["statusCode"] == 400
     assert request("/movie/693134", params={"season": "2"})["statusCode"] == 400

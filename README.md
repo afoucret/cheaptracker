@@ -117,6 +117,8 @@ The `search` action allows hybrid/text/vector queries at `GET /`. The `info` act
 | `GET /` | Admin/read JWT with `search` | Query parameters below | `200` with `count` and `results` |
 | `GET /movie/{tmdb_id}` | Admin/read JWT with `info` | Optional `lang` | `200` with one movie detail |
 | `GET /tv/{tmdb_id}` | Admin/read JWT with `info` | Optional `lang` | `200` with one TV detail |
+| `GET /movie/{tmdb_id}/torrents` | Admin/read JWT with `info` | No query parameters | `200` with movie identity, `count`, and `torrents` |
+| `GET /tv/{tmdb_id}/torrents` | Admin/read JWT with `info` | No query parameters | `200` with TV identity, `count`, and `torrents` |
 | `POST /admin/tokens` | `MASTER_API_KEY` or admin JWT with `admin` | JSON `role` and optional `ttl_sec` | `201` with a new JWT and its claims |
 | `POST /auth/renew` | Admin/read JWT with `renew` | Optional JSON `ttl_sec` | `200` with a replacement JWT and its claims |
 | `OPTIONS` on any path | None | CORS preflight | `204` with an empty body |
@@ -168,7 +170,7 @@ curl --get "$QUERY_URL" \
 
 ### Movie and TV detail by TMDB ID
 
-Use `GET /movie/{tmdb_id}` or `GET /tv/{tmdb_id}` with an admin/read JWT. Both routes accept only the optional `lang` query parameter and return the localized title/description, media metadata, and up to 100 nested torrents without search scores or the embedding vector.
+Use `GET /movie/{tmdb_id}` or `GET /tv/{tmdb_id}` with an admin/read JWT. Both routes accept only the optional `lang` query parameter and return localized title/description and media metadata without torrent objects, search scores, or the embedding vector.
 
 ```bash
 curl --fail-with-body --get "${QUERY_URL}movie/693134" \
@@ -180,6 +182,20 @@ curl --fail-with-body "${QUERY_URL}tv/1396" \
 ```
 
 A positive numeric TMDB ID is required. Unknown IDs return `404`, malformed IDs or unsupported parameters return `400`, and non-GET methods return `405`.
+
+### Torrents by media type and TMDB ID
+
+Torrent objects are exposed only through `GET /movie/{tmdb_id}/torrents` and `GET /tv/{tmdb_id}/torrents`, using the path to disambiguate movie and TV IDs. Both routes require the `info` action, accept no query parameters, and return up to 100 torrents.
+
+```bash
+curl --fail-with-body "${QUERY_URL}movie/693134/torrents" \
+  --header "Authorization: Bearer $READ_TOKEN"
+
+curl --fail-with-body "${QUERY_URL}tv/1396/torrents" \
+  --header "Authorization: Bearer $READ_TOKEN"
+```
+
+The response contains `media_key`, `media_type`, `tmdb_id`, `imdb_id`, `count`, and `torrents`. `count` is the number of returned torrent objects. Unknown media returns `404`; malformed IDs or any supplied query parameter return `400`, and unsupported methods return `405`.
 
 ### Search parameters
 
@@ -204,9 +220,9 @@ A season/episode query returns matching single episodes and full-season packs. V
 
 ### Response schemas
 
-`GET /` returns `{"count": <number>, "results": [...]}`. Each result contains `media_key`, `media_type`, `tmdb_id`, `imdb_id`, localized `title` and `description`, `lang`, `actors`, `director`, `genres`, `franchise`, `popularity`, `vote_average`, `vote_count`, `release_date`, `base_score`, `score`, `relevance`, and `torrents`.
+`GET /` returns `{"count": <number>, "results": [...]}`. Each result contains `media_key`, `media_type`, `tmdb_id`, `imdb_id`, localized `title` and `description`, `lang`, `actors`, `director`, `genres`, `franchise`, `popularity`, `vote_average`, `vote_count`, `release_date`, `base_score`, `score`, and `relevance`. Torrent objects are not included.
 
-Movie/TV detail responses contain the same media fields and localized `title`/`description`, but omit `base_score`, `score`, and `relevance`. Both search and detail responses return at most 100 torrent objects per media item. Torrent objects contain `infohash`, `name`, `season`, `episode`, `quality`, `size_bytes`, and `created_at`. Embedding vectors are never returned.
+Movie/TV detail responses contain the same media fields and localized `title`/`description`, but omit `base_score`, `score`, `relevance`, and `torrents`. The separate torrents subresources return at most 100 objects containing `infohash`, `name`, `season`, `episode`, `quality`, `size_bytes`, and `created_at`. Embedding vectors are never returned.
 
 ### API errors
 
