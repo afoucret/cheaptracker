@@ -295,7 +295,7 @@ def _compaction_query() -> str:
         SELECT {final_columns}
         FROM metadata m
         LEFT JOIN merged_torrents t USING (media_key)
-        ORDER BY m.imdb_id ASC NULLS LAST, m.media_key ASC
+        ORDER BY m.tmdb_id ASC, m.media_key ASC
     """
 
 

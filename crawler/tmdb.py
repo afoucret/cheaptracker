@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,20 @@ from urllib.request import Request, urlopen
 from botocore.exceptions import ClientError
 
 LANGUAGES = ("en", "fr", "es", "de")
-APPEND_TO_RESPONSE = "credits,external_ids,translations"
+APPEND_TO_RESPONSE = {
+    "movie": (
+        "alternative_titles,changes,credits,external_ids,images,keywords,lists,"
+        "recommendations,release_dates,reviews,similar,translations,videos"
+    ),
+    "tv": (
+        "aggregate_credits,alternative_titles,changes,content_ratings,credits,"
+        "episode_groups,external_ids,images,keywords,lists,recommendations,reviews,"
+        "similar,translations,videos"
+    ),
+}
 LANGUAGE_PATTERN = re.compile(r"^[a-z]{2}$")
+APPENDAGE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+CACHE_VERSION = "v2"
 
 
 def target_languages(value: str | Iterable[str] | None = None) -> tuple[str, ...]:
@@ -191,6 +204,21 @@ def extract_media_fields(
     }
 
 
+def _validated_append_to_response(value: str) -> str:
+    items = [item.strip() for item in value.split(",") if item.strip()]
+    if (
+        not items
+        or len(items) > 20
+        or any(not APPENDAGE_PATTERN.fullmatch(item) for item in items)
+    ):
+        raise TMDBError("TMDB append_to_response must contain 1 to 20 valid endpoint names")
+    return ",".join(sorted(set(items)))
+
+
+def _cache_digest(append_to_response: str) -> str:
+    return hashlib.sha256(append_to_response.encode("utf-8")).hexdigest()
+
+
 class TMDBClient:
     def __init__(
         self,
@@ -201,6 +229,7 @@ class TMDBClient:
         timeout_sec: float = 10.0,
         bucket: str | None = None,
         s3_client: Any | None = None,
+        append_to_response: str | None = None,
     ) -> None:
         self.read_access_token = read_access_token or os.environ.get("TMDB_API_READ_ACCESS_TOKEN")
         self.api_key = api_key or os.environ.get("TMDB_API_KEY")
@@ -210,7 +239,8 @@ class TMDBClient:
         self.timeout_sec = float(timeout_sec)
         self.bucket = bucket or os.environ.get("BUCKET") or os.environ.get("S3_BUCKET")
         self.s3_client = s3_client
-        self._locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self.append_to_response = append_to_response or os.environ.get("TMDB_APPEND_TO_RESPONSE")
+        self._locks: dict[tuple[str, int, str], asyncio.Lock] = {}
 
     async def _get(self, path: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         return await asyncio.to_thread(self._get_sync, path, dict(params))
@@ -271,17 +301,24 @@ class TMDBClient:
         tmdb_id = int(tmdb_id)
         if tmdb_id <= 0:
             raise ValueError("tmdb_id must be positive")
-        key = (media_type, tmdb_id)
+        append_to_response = _validated_append_to_response(
+            self.append_to_response or APPEND_TO_RESPONSE[media_type]
+        )
+        key = (media_type, tmdb_id, append_to_response)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            cached = await asyncio.to_thread(self._read_cache, media_type, tmdb_id)
+            cached = await asyncio.to_thread(
+                self._read_cache, media_type, tmdb_id, append_to_response
+            )
             if cached is not None:
                 return cached
             details = await self._get(
                 f"/3/{media_type}/{tmdb_id}",
-                {"append_to_response": APPEND_TO_RESPONSE},
+                {"append_to_response": append_to_response},
             )
-            await asyncio.to_thread(self._write_cache, media_type, tmdb_id, details)
+            await asyncio.to_thread(
+                self._write_cache, media_type, tmdb_id, append_to_response, details
+            )
             return details
 
     async def get_media(
@@ -298,11 +335,12 @@ class TMDBClient:
             return None
         return tmdb_id, await self.get_details(media_type, tmdb_id)
 
-    def _cache_path(self, media_type: str, tmdb_id: int) -> Path:
-        return self.cache_dir / f"{media_type}_{int(tmdb_id)}.json"
+    def _cache_path(self, media_type: str, tmdb_id: int, append_to_response: str) -> Path:
+        digest = _cache_digest(append_to_response)
+        return self.cache_dir / CACHE_VERSION / digest / f"{media_type}_{int(tmdb_id)}.json"
 
-    def _cache_key(self, media_type: str, tmdb_id: int) -> str:
-        return self._cache_path(media_type, tmdb_id).as_posix().lstrip("/")
+    def _cache_key(self, media_type: str, tmdb_id: int, append_to_response: str) -> str:
+        return self._cache_path(media_type, tmdb_id, append_to_response).as_posix().lstrip("/")
 
     def _s3(self) -> Any:
         if self.s3_client is None:
@@ -311,12 +349,14 @@ class TMDBClient:
             self.s3_client = boto3.client("s3")
         return self.s3_client
 
-    def _read_cache(self, media_type: str, tmdb_id: int) -> Mapping[str, Any] | None:
+    def _read_cache(
+        self, media_type: str, tmdb_id: int, append_to_response: str
+    ) -> Mapping[str, Any] | None:
         if self.bucket:
             try:
                 response = self._s3().get_object(
                     Bucket=self.bucket,
-                    Key=self._cache_key(media_type, tmdb_id),
+                    Key=self._cache_key(media_type, tmdb_id, append_to_response),
                 )
                 value = json.loads(response["Body"].read())
             except ClientError as exc:
@@ -328,7 +368,9 @@ class TMDBClient:
                 return None
         else:
             try:
-                with self._cache_path(media_type, tmdb_id).open("r", encoding="utf-8") as handle:
+                with self._cache_path(media_type, tmdb_id, append_to_response).open(
+                    "r", encoding="utf-8"
+                ) as handle:
                     value = json.load(handle)
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 return None
@@ -338,25 +380,26 @@ class TMDBClient:
         self,
         media_type: str,
         tmdb_id: int,
+        append_to_response: str,
         details: Mapping[str, Any],
     ) -> None:
         serialized = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
         if self.bucket:
             self._s3().put_object(
                 Bucket=self.bucket,
-                Key=self._cache_key(media_type, tmdb_id),
+                Key=self._cache_key(media_type, tmdb_id, append_to_response),
                 Body=serialized.encode("utf-8"),
                 ContentType="application/json",
             )
             return
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        destination = self._cache_path(media_type, tmdb_id)
+        destination = self._cache_path(media_type, tmdb_id, append_to_response)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         temporary_name = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
-                dir=self.cache_dir,
+                dir=destination.parent,
                 prefix=destination.name + ".",
                 suffix=".tmp",
                 delete=False,

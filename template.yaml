@@ -3,6 +3,11 @@ Transform: AWS::Serverless-2016-10-31
 Description: Serverless denormalized BitTorrent DHT media search with S3, DuckDB, TMDB, and Bedrock
 
 Parameters:
+  TokenMaxTtlSec:
+    Type: String
+    Default: '3600'
+    AllowedPattern: '^(9[0-9]{2}|[12][0-9]{3}|3[0-5][0-9]{2}|3600)$'
+    ConstraintDescription: Must be an integer between 900 and 3600 so the fixed 900-second default is valid
   TMDBApiKey:
     Type: String
     Default: ''
@@ -34,7 +39,7 @@ Parameters:
     Type: String
     Default: NONE
     AllowedValues: [NONE, AWS_IAM]
-    Description: Use AWS_IAM to restrict the Function URL instead of public anonymous access
+    Description: Optionally add AWS IAM authorization in addition to application bearer authentication
   QueryCorsOrigin:
     Type: String
     Default: '*'
@@ -173,6 +178,10 @@ Resources:
         Variables:
           BUCKET: !Ref TorrentBucket
           BEDROCK_MODEL_ID: amazon.titan-embed-text-v2:0
+          TOKEN_TTL_SEC: '900'
+          TOKEN_MAX_TTL_SEC: !Ref TokenMaxTtlSec
+          TOKEN_ISSUER: cheaptracker
+          TOKEN_AUDIENCE: cheaptracker-api
           HOME: /tmp
       Policies:
         - Statement:
@@ -205,8 +214,8 @@ Resources:
       AuthType: !Ref QueryAuthType
       Cors:
         AllowOrigins: [!Ref QueryCorsOrigin]
-        AllowMethods: [GET]
-        AllowHeaders: [content-type]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type, authorization]
 
   QueryFunctionUrlPermission:
     Type: AWS::Lambda::Permission
@@ -238,7 +247,7 @@ Outputs:
   SequentialCrawlLoopArn:
     Value: !Ref SequentialCrawlLoop
   QueryFunctionUrl:
-    Description: Public when QueryAuthType is NONE; use AWS_IAM for restricted access
+    Description: Public network access when NONE; bearer credentials are still required, and AWS_IAM adds another layer
     Value: !GetAtt QueryFunctionUrl.FunctionUrl
   QueryFunctionName:
     Value: !Ref QueryFunction

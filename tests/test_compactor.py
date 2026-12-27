@@ -72,7 +72,7 @@ def test_compaction_merges_latest_metadata_and_deduplicates_torrents(tmp_path: P
     write_parquet(
         [
             media(
-                1,
+                2,
                 "tt0000002",
                 "Old title",
                 UPDATED_OLD,
@@ -84,14 +84,14 @@ def test_compaction_merges_latest_metadata_and_deduplicates_torrents(tmp_path: P
     write_parquet(
         [
             media(
-                1,
+                2,
                 "tt0000002",
                 "New title",
                 UPDATED_NEW,
                 [torrent("a", "new duplicate", UPDATED_NEW), torrent("b", "raw only", UPDATED_NEW)],
                 popularity=20,
             ),
-            media(2, "tt0000001", "First by IMDb", UPDATED_NEW, []),
+            media(10, "tt0000001", "Second by TMDB", UPDATED_NEW, []),
         ],
         raw,
     )
@@ -105,8 +105,9 @@ def test_compaction_merges_latest_metadata_and_deduplicates_torrents(tmp_path: P
     table = pq.read_table(catalog)
     assert table.column_names == MEDIA_SCHEMA.names
     records = records_from_table(table)
-    assert [record["imdb_id"] for record in records] == ["tt0000001", "tt0000002"]
-    merged = records[1]
+    assert [record["tmdb_id"] for record in records] == [2, 10]
+    assert [record["imdb_id"] for record in records] == ["tt0000002", "tt0000001"]
+    merged = records[0]
     assert merged["titles"] == {"en": "New title"}
     assert merged["popularity"] == 20
     assert merged["updated_at"] == UPDATED_NEW

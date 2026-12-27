@@ -14,6 +14,8 @@ pytest.importorskip("pyarrow")
 
 import duckdb
 
+from query.auth import TokenService
+import query.handler as handler_module
 from query.handler import handler
 import query.search as search_module
 from query.search import BedrockEmbedder, Storage, search, validate_params
@@ -310,10 +312,87 @@ def test_validation_and_function_url_handler(tmp_path: Path, monkeypatch: pytest
         validate_params({"mode": "vector"})
 
     monkeypatch.setenv("QUERY_LOCAL_ROOT", str(tmp_path))
-    response = handler({"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": {}})
+    auth_service = TokenService(master_api_key="query-test-master-key-with-32-bytes")
+    master = auth_service.authenticate("query-test-master-key-with-32-bytes")
+    credential, _ = auth_service.create_token(master, role="read")
+    monkeypatch.setattr(handler_module, "get_auth_service", lambda: auth_service)
+    headers = {"Authorization": f"Bearer {credential}"}
+
+    unauthorized = handler({"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": {}})
+    assert unauthorized["statusCode"] == 401
+    response = handler({
+        "requestContext": {"http": {"method": "GET"}},
+        "queryStringParameters": {},
+        "headers": headers,
+    })
     assert response["statusCode"] == 200
     assert json.loads(response["body"]) == {"count": 0, "results": []}
 
-    invalid = handler({"httpMethod": "GET", "queryStringParameters": {"mode": "invalid"}})
+    invalid = handler({
+        "httpMethod": "GET",
+        "queryStringParameters": {"mode": "invalid"},
+        "headers": headers,
+    })
     assert invalid["statusCode"] == 400
-    assert handler({"httpMethod": "POST"})["statusCode"] == 405
+    assert handler({"httpMethod": "POST", "headers": headers})["statusCode"] == 405
+
+
+def test_movie_and_tv_detail_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(
+        tmp_path / "media" / "catalog.parquet",
+        [
+            media(
+                693134,
+                "Dune",
+                media_type="movie",
+                titles={"en": "Dune", "fr": "Dune FR"},
+                descriptions={"en": "Desert", "fr": "Désert"},
+                torrents=[torrent(1, "Dune.2160p")],
+            ),
+            media(
+                1396,
+                "Breaking Bad",
+                media_type="tv",
+                titles={"en": "Breaking Bad", "fr": "Breaking Bad FR"},
+                torrents=[torrent(2, "Breaking.Bad.S02E10", 2, 10)],
+            ),
+        ],
+    )
+    monkeypatch.setenv("QUERY_LOCAL_ROOT", str(tmp_path))
+    master_key = "detail-test-master-key-with-32-bytes"
+    auth_service = TokenService(master_api_key=master_key)
+    master = auth_service.authenticate(master_key)
+    credential, _ = auth_service.create_token(master, role="read")
+    monkeypatch.setattr(handler_module, "get_auth_service", lambda: auth_service)
+
+    def request(path: str, *, method: str = "GET", params=None, token: str = credential):
+        return handler({
+            "requestContext": {"http": {"method": method, "path": path}},
+            "queryStringParameters": params or {},
+            "headers": {"Authorization": f"Bearer {token}"},
+        })
+
+    movie_response = request("/movie/693134", params={"lang": "fr"})
+    assert movie_response["statusCode"] == 200
+    movie = json.loads(movie_response["body"])
+    assert movie["media_key"] == "movie:693134"
+    assert movie["media_type"] == "movie"
+    assert movie["tmdb_id"] == 693134
+    assert movie["title"] == "Dune FR"
+    assert movie["description"] == "Désert"
+    assert len(movie["torrents"]) == 1
+    assert "score" not in movie and "relevance" not in movie
+
+    tv_response = request("/tv/1396")
+    assert tv_response["statusCode"] == 200
+    tv = json.loads(tv_response["body"])
+    assert tv["media_key"] == "tv:1396"
+    assert tv["title"] == "Breaking Bad"
+    assert tv["torrents"][0]["season"] == 2
+    assert tv["torrents"][0]["episode"] == 10
+
+    assert request("/movie/999")["statusCode"] == 404
+    assert request("/movie/not-a-number")["statusCode"] == 400
+    assert request("/movie/693134", params={"season": "2"})["statusCode"] == 400
+    assert request("/movie/693134", method="POST")["statusCode"] == 405
+    assert request("/movie/693134", token=master_key)["statusCode"] == 403

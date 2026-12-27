@@ -55,9 +55,26 @@ def test_lambda_cost_and_concurrency_guardrails():
     assert query["Timeout"] == 15
     function_url = resources["QueryFunctionUrl"]["Properties"]
     assert function_url["AuthType"] == {"Ref": "QueryAuthType"}
-    assert function_url["Cors"]["AllowMethods"] == ["GET"]
+    assert function_url["Cors"]["AllowMethods"] == ["GET", "POST"]
+    assert function_url["Cors"]["AllowHeaders"] == ["content-type", "authorization"]
     assert template["Parameters"]["QueryAuthType"]["Default"] == "NONE"
     assert resources["QueryFunctionUrlPermission"]["Condition"] == "PublicQueryUrl"
+
+
+def test_jwt_auth_uses_external_master_environment_without_token_storage():
+    template = load_template()
+    assert "MasterApiKey" not in template["Parameters"]
+    assert "TokenDefaultTtlSec" not in template["Parameters"]
+    maximum_ttl = template["Parameters"]["TokenMaxTtlSec"]
+    assert maximum_ttl["Type"] == "String"
+    assert maximum_ttl["Default"] == "3600"
+    assert "AllowedPattern" in maximum_ttl
+    query = template["Resources"]["QueryFunction"]["Properties"]
+    environment = query["Environment"]["Variables"]
+    assert "MASTER_API_KEY" not in environment
+    assert environment["TOKEN_TTL_SEC"] == "900"
+    assert environment["TOKEN_MAX_TTL_SEC"] == {"Ref": "TokenMaxTtlSec"}
+    assert "auth/tokens" not in json.dumps(query["Policies"])
 
 
 def test_no_always_on_or_nat_infrastructure():

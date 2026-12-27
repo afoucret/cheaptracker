@@ -17,7 +17,7 @@ import crawler.handler as handler_module
 from crawler.handler import BedrockEmbedder, async_handler, build_media_records, write_output
 from crawler.metadata import MetadataError, MetadataFetcher, TorrentMetadata, parse_info_dictionary
 from crawler.dht import bencode_decode, bencode_decode_prefix, bencode_encode
-from crawler.tmdb import TMDBClient, extract_media_fields
+from crawler.tmdb import APPEND_TO_RESPONSE, CACHE_VERSION, TMDBClient, TMDBError, extract_media_fields
 
 
 def movie_details():
@@ -37,6 +37,13 @@ def movie_details():
             "crew": [{"name": "A Director", "job": "Director"}],
         },
         "external_ids": {"imdb_id": "tt0042"},
+        "images": {
+            "backdrops": [{"file_path": "/backdrop.jpg", "width": 1920}],
+            "posters": [{"file_path": "/poster.jpg", "width": 500}],
+            "logos": [{"file_path": "/logo.png", "width": 300}],
+        },
+        "videos": {"results": [{"key": "trailer", "site": "YouTube", "type": "Trailer"}]},
+        "recommendations": {"results": [{"id": 999, "title": "Unused recommendation"}]},
         "translations": {
             "translations": [
                 {
@@ -209,9 +216,16 @@ async def test_tmdb_details_are_cached(monkeypatch, tmp_path):
     first = await client.get_details("movie", 42)
     second = await client.get_details("movie", 42)
     assert first == second == movie_details()
-    assert calls == [("/3/movie/42", {"append_to_response": "credits,external_ids,translations"})]
-    cache_file = tmp_path / "movie_42.json"
-    assert json.loads(cache_file.read_text(encoding="utf-8"))["id"] == 42
+    assert calls == [("/3/movie/42", {"append_to_response": APPEND_TO_RESPONSE["movie"]})]
+    assert "images" in APPEND_TO_RESPONSE["movie"]
+    assert "images" in APPEND_TO_RESPONSE["tv"]
+    digest = hashlib.sha256(APPEND_TO_RESPONSE["movie"].encode()).hexdigest()
+    cache_file = tmp_path / CACHE_VERSION / digest / "movie_42.json"
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["id"] == 42
+    assert cached["images"] == movie_details()["images"]
+    assert cached["videos"] == movie_details()["videos"]
+    assert cached["recommendations"] == movie_details()["recommendations"]
 
     cached_client = TMDBClient(read_access_token="test-token", cache_dir=tmp_path)
 
@@ -220,6 +234,72 @@ async def test_tmdb_details_are_cached(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cached_client, "_get_sync", unexpected_request)
     assert await cached_client.get_details("movie", 42) == movie_details()
+
+
+@pytest.mark.asyncio
+async def test_legacy_narrow_local_cache_is_refreshed(monkeypatch, tmp_path):
+    monkeypatch.delenv("BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    (tmp_path / "movie_42.json").write_text('{"id":42,"title":"narrow"}', encoding="utf-8")
+    client = TMDBClient(api_key="test-key", cache_dir=tmp_path)
+    calls = []
+
+    def fake_get(path, params):
+        calls.append((path, params))
+        return movie_details()
+
+    monkeypatch.setattr(client, "_get_sync", fake_get)
+    result = await client.get_details("movie", 42)
+    assert result["images"] == movie_details()["images"]
+    assert calls == [("/3/movie/42", {"append_to_response": APPEND_TO_RESPONSE["movie"]})]
+
+
+@pytest.mark.asyncio
+async def test_appendage_change_uses_a_different_cache_entry(monkeypatch, tmp_path):
+    monkeypatch.delenv("BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.delenv("TMDB_APPEND_TO_RESPONSE", raising=False)
+    calls = []
+
+    def fake_get(path, params):
+        calls.append((path, params))
+        return movie_details()
+
+    client = TMDBClient(api_key="test-key", cache_dir=tmp_path)
+    monkeypatch.setattr(client, "_get_sync", fake_get)
+    await client.get_details("movie", 42)
+
+    monkeypatch.setenv("TMDB_APPEND_TO_RESPONSE", "images")
+    changed_client = TMDBClient(api_key="test-key", cache_dir=tmp_path)
+    monkeypatch.setattr(changed_client, "_get_sync", fake_get)
+    await changed_client.get_details("movie", 42)
+
+    assert calls == [
+        ("/3/movie/42", {"append_to_response": APPEND_TO_RESPONSE["movie"]}),
+        ("/3/movie/42", {"append_to_response": "images"}),
+    ]
+    assert len(list(tmp_path.glob(f"{CACHE_VERSION}/*/movie_42.json"))) == 2
+
+
+@pytest.mark.asyncio
+async def test_tmdb_append_to_response_can_be_overridden(monkeypatch, tmp_path):
+    monkeypatch.delenv("BUCKET", raising=False)
+    monkeypatch.setenv("TMDB_APPEND_TO_RESPONSE", "images,translations")
+    client = TMDBClient(api_key="test-key", cache_dir=tmp_path)
+    calls = []
+
+    def fake_get(path, params):
+        calls.append((path, params))
+        return movie_details()
+
+    monkeypatch.setattr(client, "_get_sync", fake_get)
+    await client.get_details("tv", 7)
+    assert calls == [("/3/tv/7", {"append_to_response": "images,translations"})]
+
+    monkeypatch.setenv("TMDB_APPEND_TO_RESPONSE", ",".join(f"field{index}" for index in range(21)))
+    invalid_client = TMDBClient(api_key="test-key", cache_dir=tmp_path)
+    with pytest.raises(TMDBError, match="1 to 20"):
+        await invalid_client.get_details("tv", 7)
 
 
 @pytest.mark.asyncio
@@ -240,6 +320,7 @@ async def test_tmdb_s3_cache_uses_canonical_key(monkeypatch):
             self.objects[kwargs["Key"]] = kwargs["Body"]
 
     s3 = FakeCacheS3()
+    s3.objects["cache/tmdb/movie_42.json"] = b'{"id":42,"title":"narrow legacy cache"}'
     client = TMDBClient(
         api_key="test-key",
         bucket="media-bucket",
@@ -255,8 +336,10 @@ async def test_tmdb_s3_cache_uses_canonical_key(monkeypatch):
     await client.get_details("movie", 42)
     await client.get_details("movie", 42)
     assert calls == ["/3/movie/42"]
-    assert s3.puts[0]["Key"] == "cache/tmdb/movie_42.json"
+    digest = hashlib.sha256(APPEND_TO_RESPONSE["movie"].encode()).hexdigest()
+    assert s3.puts[0]["Key"] == f"cache/tmdb/{CACHE_VERSION}/{digest}/movie_42.json"
     assert s3.puts[0]["ContentType"] == "application/json"
+    assert s3.objects["cache/tmdb/movie_42.json"] == b'{"id":42,"title":"narrow legacy cache"}'
 
 
 class FakeTMDB:

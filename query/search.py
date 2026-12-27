@@ -71,6 +71,7 @@ class SearchParams:
     lang: str = "en"
     imdb_id: str = ""
     media_type: str = ""
+    tmdb_id: int | None = None
     actor: str = ""
     director: str = ""
     franchise: str = ""
@@ -227,6 +228,7 @@ def validate_params(
         lang=lang,
         imdb_id=imdb_id,
         media_type=media_type,
+        tmdb_id=_integer(values, "tmdb_id", 1, 9_223_372_036_854_775_807),
         actor=_text(values, "actor"),
         director=_text(values, "director"),
         franchise=_text(values, "franchise"),
@@ -498,6 +500,7 @@ def _search_query(sort_by: str) -> str:
                 CAST(? AS FLOAT[{EMBEDDING_DIMENSIONS}]) AS query_embedding,
                 CAST(? AS VARCHAR) AS imdb_id,
                 CAST(? AS VARCHAR) AS media_type,
+                CAST(? AS BIGINT) AS tmdb_id,
                 CAST(? AS VARCHAR) AS actor,
                 CAST(? AS VARCHAR) AS director,
                 CAST(? AS VARCHAR) AS franchise,
@@ -609,6 +612,7 @@ def _search_query(sort_by: str) -> str:
             WHERE
                 (p.imdb_id = '' OR b.imdb_id = p.imdb_id)
                 AND (p.media_type = '' OR b.media_type = p.media_type)
+                AND (p.tmdb_id IS NULL OR b.tmdb_id = p.tmdb_id)
                 AND (
                     p.actor = '' OR len(list_filter(
                         b.actors,
@@ -742,6 +746,7 @@ class SearchEngine:
                     vector,
                     validated.imdb_id,
                     validated.media_type,
+                    validated.tmdb_id,
                     validated.actor,
                     validated.director,
                     validated.franchise,
