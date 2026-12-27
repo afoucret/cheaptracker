@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "s3_integration: opt-in loopback Moto S3 test requiring a preinstalled DuckDB httpfs extension",
+]
